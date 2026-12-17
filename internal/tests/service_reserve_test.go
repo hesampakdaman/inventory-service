@@ -64,7 +64,7 @@ func TestReserveDoesNotOversell(t *testing.T) {
 
 	var rows int
 	err := fx.Session.Query(
-		`SELECT COUNT(*) FROM reservations WHERE product_id = ?`,
+		`SELECT COUNT(reservation_id) FROM inventory WHERE product_id = ?`,
 		productID.String(),
 	).Scan(&rows)
 	require.NoError(t, err)

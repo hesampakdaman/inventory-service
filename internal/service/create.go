@@ -26,7 +26,7 @@ func (s Service) Create(ctx context.Context, cmd *commands.CreateProduct) error 
 		Description: cmd.Description,
 	}
 
-	if err := s.repo.Save(ctx, product, cmd.RequestID); err != nil {
+	if err := s.repo.Create(ctx, product); err != nil {
 		log.ErrorContext(ctx, "Failed to persist product.", slog.String("error", err.Error()))
 		return err
 	}

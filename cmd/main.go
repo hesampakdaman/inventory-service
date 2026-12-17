@@ -71,7 +71,11 @@ func (noopRepo) GetWithReservation(
 	return models.Product{}, models.ErrProductNotFound
 }
 
-func (noopRepo) Save(context.Context, models.Product, models.RequestID) error {
+func (noopRepo) Create(context.Context, models.Product) error {
+	return nil
+}
+
+func (noopRepo) Save(context.Context, models.Product) error {
 	return nil
 }
 

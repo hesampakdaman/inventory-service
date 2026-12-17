@@ -20,31 +20,21 @@ func NewWriterRepository(sess *gocql.Session) Writer {
 }
 
 func (w Writer) Get(ctx context.Context, id models.ProductID) (models.Product, error) {
-	var (
-		available   int
-		reserved    int
-		title       string
-		description string
-	)
+	p := models.Product{
+		ID:  id,
+		Res: map[models.ReservationID]models.Reservation{},
+	}
 	if err := w.session.Query(`
-        SELECT available, reserved, title, description FROM products
-        WHERE product_id = ?;`,
+        SELECT available, reserved, version FROM inventory
+        WHERE product_id = ? LIMIT 1;`,
 		id.String(),
-	).ScanContext(ctx, &available, &reserved, &title, &description); err != nil {
+	).ScanContext(ctx, &p.Available, &p.Reserved, &p.Version); err != nil {
 		if errors.Is(err, gocql.ErrNotFound) {
 			return models.Product{}, models.ErrProductNotFound
 		}
 		return models.Product{}, err
 	}
-
-	return models.Product{
-		ID:          id,
-		Available:   available,
-		Reserved:    reserved,
-		Title:       title,
-		Description: description,
-		Res:         map[models.ReservationID]models.Reservation{},
-	}, nil
+	return p, nil
 }
 
 func (w Writer) GetWithReservation(
@@ -52,84 +42,79 @@ func (w Writer) GetWithReservation(
 	productID models.ProductID,
 	reservationID models.ReservationID,
 ) (models.Product, error) {
-	var (
-		available   int
-		reserved    int
-		title       string
-		description string
-	)
-	if err := w.session.Query(`
-        SELECT available, reserved, title, description FROM products
-        WHERE product_id = ?;`,
-		productID.String(),
-	).ScanContext(ctx, &available, &reserved, &title, &description); err != nil {
-		if errors.Is(err, gocql.ErrNotFound) {
-			return models.Product{}, models.ErrProductNotFound
-		}
+	product, err := w.Get(ctx, productID)
+	if err != nil {
 		return models.Product{}, err
 	}
-	product := models.Product{
-		ID:          productID,
-		Available:   available,
-		Reserved:    reserved,
-		Title:       title,
-		Description: description,
-		Res:         map[models.ReservationID]models.Reservation{},
-	}
 
-	var (
-		quantity int
-		state    models.ReservationState
-	)
+	r := models.Reservation{ID: reservationID, ProductID: productID}
 	if err := w.session.Query(`
-        SELECT qty, state FROM reservations
+        SELECT qty, state FROM inventory
         WHERE product_id = ? AND reservation_id = ?;`,
 		productID.String(), reservationID.String(),
-	).ScanContext(ctx, &quantity, &state); err != nil {
+	).ScanContext(ctx, &r.Qty, &r.State); err != nil {
 		if errors.Is(err, gocql.ErrNotFound) {
 			return product, nil // no reservation yet
 		}
 		return models.Product{}, err
 	}
-	product.Res[reservationID] = models.Reservation{
-		ID:        reservationID,
-		ProductID: productID,
-		Qty:       quantity,
-		State:     state,
-	}
+	product.Res[reservationID] = r
 
 	return product, nil
 }
 
-func (w Writer) Save(ctx context.Context, p models.Product, req models.RequestID) error {
-	m := make(map[string]any)
-	applied, err := w.session.Query(`
-        INSERT INTO requests (product_id, request_id, created_at)
-        VALUES (?, ?, toTimestamp(now()))
+// Create stores a new product's stock at version 1, unless it already exists,
+// and then its title and description. A retry after a crash between the two
+// writes completes the second one without touching the stock.
+func (w Writer) Create(ctx context.Context, p models.Product) error {
+	if _, err := w.session.Query(`
+        INSERT INTO inventory (product_id, available, reserved, version)
+        VALUES (?, ?, ?, 1)
         IF NOT EXISTS;`,
-		p.ID.String(), req.String(),
-	).MapScanCASContext(ctx, m)
-	if err != nil {
+		p.ID.String(), p.Available, p.Reserved,
+	).MapScanCASContext(ctx, map[string]any{}); err != nil {
 		return err
 	}
-	if !applied {
-		return nil
-	}
 
+	return w.session.Query(`
+        INSERT INTO products (product_id, title, description)
+        VALUES (?, ?, ?);`,
+		p.ID.String(), p.Title, p.Description,
+	).ExecContext(ctx)
+}
+
+// Save writes the product's stock and reservations in one conditional batch.
+// It applies only if the stored version still equals p.Version, the version
+// that was read; otherwise it returns models.ErrConflict.
+func (w Writer) Save(ctx context.Context, p models.Product) error {
 	batch := w.session.Batch(gocql.LoggedBatch)
 
 	batch.Query(`
-        INSERT INTO products (product_id, available, reserved, title, description)
-        VALUES (?, ?, ?, ?, ?);`,
-		p.ID.String(), p.Available, p.Reserved, p.Title, p.Description,
+        UPDATE inventory SET available = ?, reserved = ?, version = ?
+        WHERE product_id = ?
+        IF version = ?;`,
+		p.Available, p.Reserved, p.Version+1, p.ID.String(), p.Version,
 	)
 	for _, r := range p.Reservations() {
 		batch.Query(`
-        INSERT INTO reservations (product_id, reservation_id, qty, state)
+        INSERT INTO inventory (product_id, reservation_id, qty, state)
         VALUES (?, ?, ?, ?);`,
 			p.ID.String(), r.ID.String(), r.Qty, r.State,
 		)
 	}
 
-	return batch.ExecContext(ctx)
+	applied, iter, err := batch.MapExecCASContext(ctx, map[string]any{})
+	if iter != nil {
+		if cerr := iter.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if !applied {
+		return models.ErrConflict
+	}
+
+	return nil
 }
