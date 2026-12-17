@@ -15,7 +15,8 @@ type Repository interface {
 		models.ProductID,
 		models.ReservationID,
 	) (models.Product, error)
-	Save(context.Context, models.Product, models.RequestID) error
+	Create(context.Context, models.Product) error
+	Save(context.Context, models.Product) error
 }
 
 type Producer interface {

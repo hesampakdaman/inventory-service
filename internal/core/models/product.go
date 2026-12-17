@@ -17,9 +17,11 @@ func (p ProductID) UUID() uuid.UUID {
 }
 
 type Product struct {
-	ID          ProductID
-	Available   int
-	Reserved    int
+	ID        ProductID
+	Available int
+	Reserved  int
+	Version   int
+
 	Title       string
 	Description string
 

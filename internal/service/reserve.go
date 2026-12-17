@@ -4,10 +4,18 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
+	"time"
 
 	"github.com/hesampakdaman/inventory-service/internal/core/commands"
 	"github.com/hesampakdaman/inventory-service/internal/core/events"
 	"github.com/hesampakdaman/inventory-service/internal/core/models"
+)
+
+const (
+	maxReserveAttempts = 10
+	baseBackoff        = 5 * time.Millisecond
+	maxBackoff         = 200 * time.Millisecond
 )
 
 func (s Service) Reserve(ctx context.Context, cmd *commands.ReserveProduct) error {
@@ -22,36 +30,44 @@ func (s Service) Reserve(ctx context.Context, cmd *commands.ReserveProduct) erro
 
 	log.DebugContext(ctx, "Starting reservation flow.")
 
-	product, err := s.repo.GetWithReservation(ctx, cmd.ProductID, resID)
-	if err != nil && !errors.Is(err, models.ErrProductNotFound) {
-		log.ErrorContext(
+	var (
+		res      models.Reservation
+		err      error
+		attempts int
+	)
+	for attempts = 1; ; attempts++ {
+		res, err = s.tryReserve(ctx, cmd, resID)
+		if !errors.Is(err, models.ErrConflict) || attempts == maxReserveAttempts {
+			break
+		}
+		wait := backoff(attempts)
+		log.DebugContext(
 			ctx,
-			"Failed to read product/reservation from repository.",
-			slog.String("error", err.Error()),
+			"Version conflict, retrying.",
+			slog.Int("attempt", attempts),
+			slog.Duration("backoff", wait),
 		)
+		if err := sleep(ctx, wait); err != nil {
+			return err
+		}
+	}
+	log = log.With(slog.Int("attempts", attempts))
+
+	if err != nil {
+		level := slog.LevelError
+		if errors.Is(err, models.ErrInsufficientStock) {
+			level = slog.LevelInfo // sold out is an outcome, not a fault
+		}
+		log.Log(ctx, level, "Reservation failed.", slog.String("error", err.Error()))
 		return err
 	}
 
-	if reservation, err := product.Reservation(resID); err == nil {
-		log.DebugContext(ctx, "Reservation already exists. Republishing event.")
-		return s.republishReservation(ctx, reservation, cmd.RequestID)
-	}
-
-	if err := product.Reserve(cmd.Qty, resID); err != nil {
-		log.ErrorContext(ctx, "Reservation validation failed.", slog.String("error", err.Error()))
-		return err
-	}
-
-	if err := s.repo.Save(ctx, product, cmd.RequestID); err != nil {
-		log.ErrorContext(ctx, "Failed to persist reservation.", slog.String("error", err.Error()))
-		return err
-	}
-
-	if err = s.bus.Publish(ctx, product.ID.UUID(), events.ReservationCreated{
+	// One publish, whether we just reserved or the reservation already existed.
+	if err := s.bus.Publish(ctx, cmd.ProductID.UUID(), events.ReservationCreated{
 		ReservationID: resID,
-		ProductID:     product.ID,
+		ProductID:     cmd.ProductID,
 		RequestID:     cmd.RequestID,
-		Qty:           cmd.Qty,
+		Qty:           res.Qty,
 	}); err != nil {
 		log.ErrorContext(
 			ctx,
@@ -65,15 +81,44 @@ func (s Service) Reserve(ctx context.Context, cmd *commands.ReserveProduct) erro
 	return nil
 }
 
-func (s Service) republishReservation(
+// tryReserve is one read, check, write round. models.ErrConflict means the
+// product changed after we read it: read again and retry.
+func (s Service) tryReserve(
 	ctx context.Context,
-	r models.Reservation,
-	reqID models.RequestID,
-) error {
-	return s.bus.Publish(ctx, r.ProductID.UUID(), events.ReservationCreated{
-		ReservationID: r.ID,
-		ProductID:     r.ProductID,
-		RequestID:     reqID,
-		Qty:           r.Qty,
-	})
+	cmd *commands.ReserveProduct,
+	resID models.ReservationID,
+) (models.Reservation, error) {
+	product, err := s.repo.GetWithReservation(ctx, cmd.ProductID, resID)
+	if err != nil {
+		return models.Reservation{}, err
+	}
+
+	if r, err := product.Reservation(resID); err == nil {
+		return r, nil // already reserved, by an earlier attempt or a duplicate
+	}
+
+	if err := product.Reserve(cmd.Qty, resID); err != nil {
+		return models.Reservation{}, err
+	}
+
+	if err := s.repo.Save(ctx, product); err != nil {
+		return models.Reservation{}, err
+	}
+
+	return product.Res[resID], nil
+}
+
+// backoff picks a random wait between 0 and baseBackoff·2^(attempt-1), capped
+// at maxBackoff. The randomness spreads out buyers that conflicted together.
+func backoff(attempt int) time.Duration {
+	return rand.N(min(baseBackoff<<(attempt-1), maxBackoff))
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
 }
