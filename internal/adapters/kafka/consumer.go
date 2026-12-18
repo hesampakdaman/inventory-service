@@ -2,6 +2,8 @@ package kafka
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -39,6 +41,10 @@ func (c Consumer) Consume(ctx context.Context) {
 				}
 
 				if err := c.bus.Handle(ctx, msg); err != nil {
+					if errors.Is(err, messagebus.ErrNoHandler) {
+						c.logger.Debug("no handler, skipping", slog.String("type", fmt.Sprintf("%T", msg)))
+						continue
+					}
 					c.logger.Error("handler failed", slog.Any("err", err))
 					continue
 				}
