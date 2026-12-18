@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -96,6 +97,16 @@ func TestHTTPPostReserveSuccess(t *testing.T) {
 	body := strings.TrimSpace(string(data))
 
 	// Assert
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
 	assert.Empty(t, body)
+
+	resID := models.NewReservationID(productID, models.RequestID(request.RequestID))
+	require.Eventually(t, func() bool {
+		product, err := fx.App.Repo.GetWithReservation(t.Context(), productID, resID)
+		if err != nil {
+			return false
+		}
+		res, err := product.Reservation(resID)
+		return err == nil && res.Qty == request.Qty
+	}, 10*time.Second, 100*time.Millisecond)
 }

@@ -41,11 +41,14 @@ func (h *httpHandler) Reserve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.bus.Handle(r.Context(), &commands.ReserveProduct{
+	if err := h.bus.Publish(r.Context(), productID, commands.ReserveProduct{
 		ProductID: models.ProductID(productID),
 		RequestID: models.RequestID(req.RequestID),
 		Qty:       req.Qty,
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
+
+	w.WriteHeader(http.StatusAccepted)
 }
