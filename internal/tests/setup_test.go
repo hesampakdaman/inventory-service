@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -48,17 +49,23 @@ func (k KafkaTestCluster) NewTopicClient(t *testing.T) (*kgo.Client, string) {
 		t.Fatalf("failed to create topic %q: %v", topic, err)
 	}
 
-	client := must(kgo.NewClient(
-		kgo.SeedBrokers(k.brokers...),
-		kgo.ConsumerGroup("inventory-service"),
-		kgo.ConsumeTopics(topic),
-	))
+	return k.NewClient(topic), topic
+}
 
-	return client, topic
+// NewClient joins the topic's consumer group. A second client on the same topic
+// continues from the committed offset, like a restarted service.
+func (k KafkaTestCluster) NewClient(topic string, opts ...kgo.Opt) *kgo.Client {
+	return must(kgo.NewClient(append([]kgo.Opt{
+		kgo.SeedBrokers(k.brokers...),
+		// One group per topic, so parallel tests don't rebalance each other.
+		kgo.ConsumerGroup("inventory-service-" + topic),
+		kgo.ConsumeTopics(topic),
+		kgo.AutoCommitMarks(), // commit only records the consumer has marked
+	}, opts...)...))
 }
 
 func (k KafkaTestCluster) createTopic(ctx context.Context, topic string) error {
-	_, _, err := k.container.Exec(ctx, []string{
+	code, out, err := k.container.Exec(ctx, []string{
 		"/usr/bin/kafka-topics",
 		"--create",
 		"--topic", topic,
@@ -66,7 +73,14 @@ func (k KafkaTestCluster) createTopic(ctx context.Context, topic string) error {
 		"--partitions", "1",
 		"--replication-factor", "1",
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		msg, _ := io.ReadAll(out)
+		return fmt.Errorf("kafka-topics exited with %d: %s", code, msg)
+	}
+	return nil
 }
 
 func (c CassandraTestDB) Session(t *testing.T) (*gocql.Session, error) {
