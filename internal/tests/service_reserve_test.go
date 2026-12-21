@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"sync"
 	"testing"
 	"time"
@@ -10,6 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/hesampakdaman/inventory-service/internal/core/commands"
+	"github.com/hesampakdaman/inventory-service/internal/core/events"
+	"github.com/hesampakdaman/inventory-service/internal/core/messagebus"
 	"github.com/hesampakdaman/inventory-service/internal/core/models"
 )
 
@@ -32,17 +35,37 @@ func TestReserveDoesNotOversell(t *testing.T) {
 		return err == nil
 	}, 10*time.Second, 10*time.Millisecond)
 
+	var (
+		mu      sync.Mutex
+		created []events.ReservationCreated
+		failed  []events.ReservationFailed
+	)
+	_ = messagebus.Register(fx.Bus, func(_ context.Context, e *events.ReservationCreated) error {
+		mu.Lock()
+		defer mu.Unlock()
+		created = append(created, *e)
+		return nil
+	})
+	_ = messagebus.Register(fx.Bus, func(_ context.Context, e *events.ReservationFailed) error {
+		mu.Lock()
+		defer mu.Unlock()
+		failed = append(failed, *e)
+		return nil
+	})
+
 	// Act
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	errs := make([]error, buyers)
+	requestIDs := make([]models.RequestID, buyers)
 
 	for i := range buyers {
+		requestIDs[i] = models.RequestID(uuid.New())
 		wg.Go(func() {
 			<-start // everyone waits here
 			errs[i] = fx.Bus.Handle(t.Context(), &commands.ReserveProduct{
 				ProductID: productID,
-				RequestID: models.RequestID(uuid.New()),
+				RequestID: requestIDs[i],
 				Qty:       1,
 			})
 		})
@@ -52,15 +75,29 @@ func TestReserveDoesNotOversell(t *testing.T) {
 	wg.Wait()
 
 	// Assert
-	var reserved int
 	for _, err := range errs {
-		if err == nil {
-			reserved++
-			continue
-		}
-		assert.ErrorIs(t, err, models.ErrInsufficientStock)
+		require.NoError(t, err) // a rejection is reported as an event, not an error
 	}
-	assert.Equal(t, 1, reserved)
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(created)+len(failed) >= buyers
+	}, 10*time.Second, 10*time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Every buyer hears exactly one outcome: one winner, the rest sold out.
+	require.Len(t, created, 1)
+	require.Len(t, failed, buyers-1)
+	notified := []models.RequestID{created[0].RequestID}
+	for _, e := range failed {
+		notified = append(notified, e.RequestID)
+		assert.Equal(t, productID, e.ProductID)
+		assert.Equal(t, models.NewReservationID(productID, e.RequestID), e.ReservationID)
+		assert.Equal(t, events.ReasonInsufficientStock, e.Reason)
+	}
+	assert.ElementsMatch(t, requestIDs, notified)
 
 	var rows int
 	err := fx.Session.Query(

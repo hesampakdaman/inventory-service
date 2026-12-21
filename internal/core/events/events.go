@@ -45,8 +45,16 @@ type ReservationCancelled struct {
 	RequestID     uuid.UUID            `json:"request_id"`
 }
 
+// Reasons in ReservationFailed. Clients match on these, so keep them stable.
+const (
+	ReasonInsufficientStock = "insufficient_stock"
+	ReasonProductNotFound   = "product_not_found"
+	ReasonConflict          = "conflict" // still conflicting after every retry
+)
+
 type ReservationFailed struct {
-	ProductID models.ProductID `json:"product_id"`
-	RequestID models.RequestID `json:"request_id"`
-	Reason    string           `json:"reason"`
+	ReservationID models.ReservationID `json:"reservation_id"`
+	ProductID     models.ProductID     `json:"product_id"`
+	RequestID     models.RequestID     `json:"request_id"`
+	Reason        string               `json:"reason"`
 }

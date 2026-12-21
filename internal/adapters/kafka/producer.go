@@ -42,6 +42,7 @@ func newProducer(logger *slog.Logger, client *kgo.Client, topic Topic) *Producer
 		reflect.TypeOf(commands.ReserveProduct{}):   topic,
 		reflect.TypeOf(events.ProductCreated{}):     topic,
 		reflect.TypeOf(events.ReservationCreated{}): topic,
+		reflect.TypeOf(events.ReservationFailed{}):  topic,
 	}
 	return &Producer{logger: logger, client: client, topicMap: topicMap}
 }

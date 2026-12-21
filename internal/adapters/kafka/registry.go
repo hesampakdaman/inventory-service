@@ -10,4 +10,5 @@ var registry = map[string]func() any{
 	"ProductCreated":     func() any { return new(events.ProductCreated) },
 	"ReserveProduct":     func() any { return new(commands.ReserveProduct) },
 	"ReservationCreated": func() any { return new(events.ReservationCreated) },
+	"ReservationFailed":  func() any { return new(events.ReservationFailed) },
 }

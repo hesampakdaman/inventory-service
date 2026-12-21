@@ -54,12 +54,28 @@ func (s Service) Reserve(ctx context.Context, cmd *commands.ReserveProduct) erro
 	log = log.With(slog.Int("attempts", attempts))
 
 	if err != nil {
-		level := slog.LevelError
-		if errors.Is(err, models.ErrInsufficientStock) {
-			level = slog.LevelInfo // sold out is an outcome, not a fault
+		reason, ok := failureReason(err)
+		if !ok {
+			// A fault such as Cassandra being down: return it so the command is retried.
+			log.ErrorContext(ctx, "Reservation failed.", slog.String("error", err.Error()))
+			return err
 		}
-		log.Log(ctx, level, "Reservation failed.", slog.String("error", err.Error()))
-		return err
+
+		log.InfoContext(ctx, "Reservation rejected.", slog.String("reason", reason))
+		if err := s.bus.Publish(ctx, cmd.ProductID.UUID(), events.ReservationFailed{
+			ReservationID: resID,
+			ProductID:     cmd.ProductID,
+			RequestID:     cmd.RequestID,
+			Reason:        reason,
+		}); err != nil {
+			log.ErrorContext(
+				ctx,
+				"Failed to publish ReservationFailed event.",
+				slog.String("error", err.Error()),
+			)
+			return err // not reported yet: retry
+		}
+		return nil // reported; a retry would only repeat it
 	}
 
 	// One publish, whether we just reserved or the reservation already existed.
@@ -106,6 +122,21 @@ func (s Service) tryReserve(
 	}
 
 	return product.Res[resID], nil
+}
+
+// failureReason maps an error that rejects the request to its reason. ok is
+// false for faults, such as Cassandra being unreachable, that a retry may fix.
+func failureReason(err error) (reason string, ok bool) {
+	switch {
+	case errors.Is(err, models.ErrInsufficientStock):
+		return events.ReasonInsufficientStock, true
+	case errors.Is(err, models.ErrProductNotFound):
+		return events.ReasonProductNotFound, true
+	case errors.Is(err, models.ErrConflict):
+		return events.ReasonConflict, true
+	default:
+		return "", false
+	}
 }
 
 // backoff picks a random wait between 0 and baseBackoff·2^(attempt-1), capped
