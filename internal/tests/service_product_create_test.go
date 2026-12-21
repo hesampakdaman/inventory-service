@@ -29,9 +29,9 @@ func TestCreateProduct(t *testing.T) {
 		Available:   1,
 	}
 
-	var received *events.ProductCreated
+	received := make(chan *events.ProductCreated, 1)
 	_ = messagebus.Register(fx.Bus, func(ctx context.Context, e *events.ProductCreated) error {
-		received = e
+		received <- e
 		return nil
 	})
 
@@ -46,13 +46,12 @@ func TestCreateProduct(t *testing.T) {
 	require.NoError(t, err)
 
 	// Assert
-	require.Eventually(t,
-		func() bool { return received != nil },
-		time.Second,         // Wait for
-		10*time.Millisecond, // Tick rate
-
-	)
-	assert.Equal(t, expected, received)
+	select {
+	case got := <-received:
+		assert.Equal(t, expected, got)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ProductCreated")
+	}
 }
 
 func TestCreateProductIdempotent(t *testing.T) {
